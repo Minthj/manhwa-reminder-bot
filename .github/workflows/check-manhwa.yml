@@ -1,0 +1,54 @@
+name: Check Manhwa Updates
+
+on:
+  schedule:
+    # မိနစ် ၃၀ တစ်ခါ run မယ် (Private repo သုံးရင် free minutes ချွေတာဖို့ "0 * * * *" ပြောင်းပါ)
+    - cron: "*/30 * * * *"
+  workflow_dispatch: # GitHub Actions tab ကနေ ကိုယ်တိုင် Run workflow နှိပ်စမ်းလို့ရအောင်
+
+jobs:
+  check-updates:
+    runs-on: ubuntu-latest
+
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:latest
+        ports:
+          - 8191:8191
+        env:
+          LOG_LEVEL: info
+          TZ: Asia/Yangon
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Wait for FlareSolverr
+        run: |
+          for i in {1..30}; do
+            if curl -sf http://localhost:8191/health > /dev/null || curl -sf http://localhost:8191/ > /dev/null; then
+              echo "FlareSolverr is ready!"
+              exit 0
+            fi
+            echo "Waiting for FlareSolverr ($i/30)..."
+            sleep 2
+          done
+          echo "FlareSolverr failed to start"
+          exit 1
+
+      - name: Check Manhwa Updates
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          FLARESOLVERR_URL: http://localhost:8191/v1
+        run: node scripts/check-updates.js
