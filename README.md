@@ -1,29 +1,29 @@
-# Manhwa Chapter Reminder Bot
+# Manhwa Chapter Reminder Bot (v2)
 
-Vercel (Webhook) + Supabase (PostgreSQL) + GitHub Actions (Smart Direct Fetch + FlareSolverr) သုံးထားတဲ့ Manhwa Update Reminder Telegram Bot ဖြစ်ပါတယ်။
+Vercel (Webhook) + Supabase (PostgreSQL) + GitHub Actions (Direct Parallel Fetch + FlareSolverr Session Reuse) သုံးထားတဲ့ Version 2 Bot ဖြစ်ပါတယ်။
 
-## Setup Steps
+## v2 New Features
+- **Auto Title + Instant Chapter Detection on `/track`** (Direct fetch ရတဲ့ site ဆို 2-3s အတွင်း ပြန်ဖြေမယ်၊ Cloudflare site ဆို GitHub Actions FlareSolverr ကို auto လှမ်းနှိုးပြီး ~30-45s အတွင်း ပြန်ပို့ပေးမယ်)
+- **Mass Release Support**: တစ်ပြိုင်တည်း အပိုင်းများစွာ ထွက်ရင် Chapter list အစုံ (links အပါအဝင်) တစ်စောင်တည်း ပို့ပေးမယ်
+- **Locked / Coin Chapter Filter**: Coin, VIP, Premium, Locked, Early Access countdown ပါတဲ့ chapter တွေကို ဖယ်ထုတ်ပေးမယ်
+- **Fixed Chapter Parsing**: `href` URL ကို ဦးစားပေးဖတ်ပြီး HTML tag တွေကြား space ခြားဖတ်တာမို့ `24510` လို ဂဏန်းကပ်မှားတဲ့ bug မဖြစ်တော့ပါ
+- **100+ Manhwa Ready**: `/list` Pagination (15 items/page), Direct concurrency (5), FlareSolverr session reuse, Telegram 429 rate-limit auto-retry
+- **Scheduled 4x/day + On-Demand `/check`**: မြန်မာစံတော်ချိန် 9:30 AM, 2:30 PM, 7:30 PM, 11:30 PM Auto run + ကိုယ်စစ်ချင်ချိန် `/check` သို့မဟုတ် `/check <ID>`
 
-1. **Supabase**: `supabase.sql` ကို Supabase SQL Editor မှာ run ပါ။
-2. **Install Lockfile**: Local folder ထဲမှာ `npm install` run ပြီး `package-lock.json` ထွက်လာအောင်လုပ်ပါ။
-3. **GitHub Secrets**: Repo `Settings -> Secrets and variables -> Actions` မှာ ထည့်ပါ:
-   - `TELEGRAM_BOT_TOKEN`
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-4. **Vercel Deploy**: Repo ကို import လုပ်ပြီး Environment Variables ထည့်ပါ:
-   - `TELEGRAM_BOT_TOKEN`
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-   - `TELEGRAM_WEBHOOK_SECRET`
-5. **Set Telegram Webhook**:
-   ```bash
-   curl -X POST "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/setWebhook" \
-     -H "Content-Type: application/json" \
-     -d '{"url":"https://<YOUR_VERCEL_DOMAIN>/api/webhook","secret_token":"<YOUR_WEBHOOK_SECRET>","allowed_updates":["message","channel_post"]}'
-   ```
+## v2 Upgrade Checklist
+1. GitHub မှာ Fine-grained Personal Access Token (PAT) ထုတ်ပါ (`manhwa-reminder-bot` repo တစ်ခုတည်းအတွက် **Actions: Read and write** permission ပေးပါ)။
+2. Vercel Environment Variables မှာ အသစ် ၂ ခု ထပ်ထည့်ပါ:
+   - `GITHUB_TOKEN` = အပေါ်က Fine-grained PAT
+   - `GITHUB_REPO` = `Minthj/manhwa-reminder-bot`
+3. Local folder ထဲမှာ v2 ဖိုင်တွေ အစားထိုးပြီး `npm install` run ကာ GitHub ပေါ် push တင်ပါ။
+4. Telegram မှာ `/setchapter 1 265` (သို့) `/check` နဲ့ စမ်းသပ်ပါ။
 
 ## Bot Commands
-- `/track <url>` — Manhwa အသစ်ထည့်ရန်
+- `/track <url>` — Manhwa အသစ်ထည့်ရန် (Auto Name + Latest Chapter)
 - `/track <url> | <Title>` — ကိုယ်တိုင်နာမည်သတ်မှတ်ပြီး ထည့်ရန်
-- `/list` — Track ထားတဲ့ စာရင်းကြည့်ရန်
+- `/list [page]` — စာရင်းကြည့်ရန် (ဥပမာ `/list 2`)
+- `/check` — လက်ရှိ chat ထဲက Manhwa အားလုံး အခုချက်ချင်းစစ်ရန်
+- `/check <ID>` — ID တစ်ခုတည်းကို အမြန်စစ်ရန်
+- `/rename <ID> <New Title>` — နာမည်ပြောင်းရန်
+- `/setchapter <ID> <Number>` — `last_chapter` ပြင်ရန်
 - `/untrack <ID or URL>` — စာရင်းမှ ဖျက်ရန်

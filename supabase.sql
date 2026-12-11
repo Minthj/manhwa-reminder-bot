@@ -12,5 +12,10 @@ CREATE TABLE IF NOT EXISTS tracked_manhwas (
 CREATE INDEX IF NOT EXISTS idx_tracked_manhwas_chat_id
   ON tracked_manhwas (chat_id);
 
--- Security: Public anon key နဲ့ တိုက်ရိုက်ဝင်ပြင်လို့မရအောင် RLS ဖွင့်ထားမယ်
+-- Security: Public anon/publishable key နဲ့ တိုက်ရိုက်ဝင်ပြင်လို့မရအောင် RLS ဖွင့်ထားမယ်
 ALTER TABLE tracked_manhwas ENABLE ROW LEVEL SECURITY;
+
+-- Service role permissions (42501 permission denied မတက်အောင်)
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.tracked_manhwas TO service_role;
+GRANT USAGE, SELECT ON SEQUENCE public.tracked_manhwas_id_seq TO service_role;

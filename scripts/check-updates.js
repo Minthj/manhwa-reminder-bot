@@ -1,62 +1,72 @@
-import * as cheerio from "cheerio";
 import { createClient } from "@supabase/supabase-js";
+import { extractChapters, fetchDirect } from "../lib/parser.js";
+import { formatReminderMessage, sendMessage } from "../lib/telegram.js";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const FLARESOLVERR_URL = process.env.FLARESOLVERR_URL || "http://localhost:8191/v1";
+
+// Workflow dispatch inputs (empty on scheduled cron runs)
+const RUN_MODE = (process.env.RUN_MODE || "cron").trim(); // cron | manual | init
+const FILTER_CHAT_ID = (process.env.TARGET_CHAT_ID || "").trim();
+const FILTER_TARGET_ID = (process.env.TARGET_ID || "").trim();
+
+const DIRECT_CONCURRENCY = 5;
+const TELEGRAM_PACING_MS = 1200;
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-const BROWSER_HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-  "Accept-Language": "en-US,en;q=0.9",
-};
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function isCloudflareBlocked(status, html = "") {
-  if ([403, 429, 503].includes(status)) return true;
-  const lower = html.toLowerCase();
-  return (
-    lower.includes("<title>just a moment...</title>") ||
-    lower.includes("cf-browser-verification") ||
-    lower.includes("attention required! | cloudflare") ||
-    lower.includes("challenge-platform")
-  );
+// FlareSolverr session helpers (reusing 1 browser session is 2-3x faster for 100+ URLs)
+async function createFlareSession() {
+  try {
+    const res = await fetch(FLARESOLVERR_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: "sessions.create" }),
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await res.json();
+    if (data.status === "ok" && data.session) {
+      console.log(`FlareSolverr session created: ${data.session}`);
+      return data.session;
+    }
+  } catch (err) {
+    console.warn("Could not create FlareSolverr session (will use stateless requests):", err.message);
+  }
+  return null;
 }
 
-async function fetchDirect(url) {
+async function destroyFlareSession(sessionId) {
+  if (!sessionId) return;
   try {
-    const res = await fetch(url, {
-      headers: BROWSER_HEADERS,
+    await fetch(FLARESOLVERR_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: "sessions.destroy", session: sessionId }),
       signal: AbortSignal.timeout(15000),
     });
-    const html = await res.text();
-    if (isCloudflareBlocked(res.status, html)) {
-      return { ok: false, reason: `Blocked (${res.status})` };
-    }
-    if (!res.ok) {
-      return { ok: false, reason: `HTTP ${res.status}` };
-    }
-    return { ok: true, html };
-  } catch (err) {
-    return { ok: false, reason: err.message };
+    console.log(`FlareSolverr session destroyed: ${sessionId}`);
+  } catch {
+    // ignore cleanup errors
   }
 }
 
-async function fetchViaFlareSolverr(url) {
+async function fetchViaFlareSolverr(url, sessionId) {
+  const payload = {
+    cmd: "request.get",
+    url,
+    maxTimeout: 60000,
+    ...(sessionId ? { session: sessionId } : {}),
+  };
+
   const res = await fetch(FLARESOLVERR_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      cmd: "request.get",
-      url,
-      maxTimeout: 60000,
-    }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(70000),
   });
 
@@ -72,221 +82,233 @@ async function fetchViaFlareSolverr(url) {
   return data.solution.response;
 }
 
-function extractTitle($, fallbackUrl) {
-  const candidates = [
-    $("h1").first().text().trim(),
-    $('meta[property="og:title"]').attr("content")?.trim(),
-    $("title").text().trim(),
-  ].filter(Boolean);
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
 
-  if (candidates.length === 0) return fallbackUrl;
-
-  // Site နာမည် suffix တွေ ရှင်းမယ် (ဥပမာ "Nano Machine - Asura Scans")
-  return candidates[0].replace(/\s*[-|–—]\s*(asura|scans|comic|manga|manhwa|read).*$/i, "").trim();
-}
-
-function getSeriesSlug(pageUrl) {
-  try {
-    const parts = new URL(pageUrl).pathname.split("/").filter(Boolean);
-    const last = parts[parts.length - 1] || "";
-    // Asura လို နောက်ဆုံးမှာ random hash ပါတတ်တဲ့ slug (e.g. nano-machine-a1b2c3d4) ကို အဓိက စာသားယူမယ်
-    return last.replace(/-[a-f0-9]{6,}$/i, "").toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
-function parseChapterNumber(text, href) {
-  const textMatch = text.match(/(?:chapter|ch\.?|ep\.?)\s*(\d+(?:\.\d+)?)/i);
-  if (textMatch) return parseFloat(textMatch[1]);
-
-  const hrefMatch = href.match(/(?:chapter|ch|ep)[-_\/](\d+(?:\.\d+)?)/i);
-  if (hrefMatch) return parseFloat(hrefMatch[1]);
-
-  return null;
-}
-
-function extractLatestChapter(html, pageUrl) {
-  const $ = cheerio.load(html);
-  const title = extractTitle($, pageUrl);
-  const slug = getSeriesSlug(pageUrl);
-
-  const collectCandidates = (root, requireSlugMatch) => {
-    const found = [];
-    root.find("a[href]").each((_, el) => {
-      const href = $(el).attr("href") || "";
-      const text = $(el).text().replace(/\s+/g, " ").trim();
-      const lowerHref = href.toLowerCase();
-
-      if (requireSlugMatch && slug && !lowerHref.includes(slug)) {
-        return;
-      }
-
-      const chapterNum = parseChapterNumber(text, href);
-      if (chapterNum !== null && !Number.isNaN(chapterNum)) {
-        let absUrl = pageUrl;
-        try {
-          absUrl = new URL(href, pageUrl).href;
-        } catch {
-          // ignore invalid relative url
-        }
-        found.push({ chapter: chapterNum, chapterUrl: absUrl });
-      }
-    });
-    return found;
-  };
-
-  // Pass 1: Series slug ပါတဲ့ link တွေကို အရင်ရှာမယ် (Sidebar တခြား Manhwa တွေနဲ့ မမှားအောင်)
-  let candidates = collectCandidates($.root(), true);
-
-  // Pass 2: တချို့ site တွေက chapter URL မှာ slug မပါဘဲ ID ပဲပါတတ်လို့ sidebar/nav ဖယ်ပြီး ပြန်ရှာမယ်
-  if (candidates.length === 0) {
-    $("aside, nav, footer, header, .sidebar, .popular, .related, #sidebar").remove();
-    candidates = collectCandidates($.root(), false);
-  }
-
-  if (candidates.length === 0) {
-    return { title, latest: null };
-  }
-
-  // Chapter နံပါတ် အကြီးဆုံးကို ယူမယ်
-  candidates.sort((a, b) => b.chapter - a.chapter);
-  return { title, latest: candidates[0] };
-}
-
-async function scrapeManhwa(url) {
-  // Tier 1: Fast direct fetch
-  const direct = await fetchDirect(url);
-  if (direct.ok) {
-    const parsed = extractLatestChapter(direct.html, url);
-    if (parsed.latest) {
-      console.log(`  [Direct OK] Latest Ch: ${parsed.latest.chapter}`);
-      return parsed;
+  async function runner() {
+    while (nextIdx < items.length) {
+      const current = nextIdx++;
+      results[current] = await worker(items[current], current);
     }
-    console.log("  [Direct 200 but no chapters found -> Fallback to FlareSolverr]");
-  } else {
-    console.log(`  [Direct failed: ${direct.reason} -> Fallback to FlareSolverr]`);
   }
 
-  // Tier 2: FlareSolverr (Cloudflare bypass + JS rendering)
-  const fsHtml = await fetchViaFlareSolverr(url);
-  const parsed = extractLatestChapter(fsHtml, url);
-  if (parsed.latest) {
-    console.log(`  [FlareSolverr OK] Latest Ch: ${parsed.latest.chapter}`);
-  } else {
-    console.log("  [FlareSolverr OK but chapter selector matched nothing]");
-  }
-  return parsed;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runner());
+  await Promise.all(workers);
+  return results;
 }
 
-async function sendTelegramReminder(chatId, title, chapter, link) {
-  const message = `${title} Chapter ${chapter} အသစ်ထွက်ပါပြီ မင်မင်တို့\n\n🔗 ${link}`;
+async function processScrapedResult(url, subscribers, parsed, stats) {
+  const now = new Date().toISOString();
 
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: message,
-    }),
-  });
-
-  const data = await res.json();
-  if (!data.ok) {
-    console.error(`  Telegram error for chat ${chatId}:`, data.description);
+  if (!parsed || !parsed.latest) {
+    console.warn(`  ⚠️ Could not extract free chapter from ${url}`);
+    stats.failedUrls.push(url);
+    return;
   }
-  return data.ok;
+
+  const { title: scrapedTitle, chapters, latest, skippedLocked } = parsed;
+
+  for (const sub of subscribers) {
+    const displayTitle = sub.title || scrapedTitle || url;
+
+    // 1. First-time baseline setup
+    if (sub.last_chapter === null) {
+      await supabase
+        .from("tracked_manhwas")
+        .update({
+          title: displayTitle,
+          last_chapter: latest.chapter,
+          last_checked_at: now,
+        })
+        .eq("id", sub.id);
+
+      console.log(`  📌 Baseline set for chat ${sub.chat_id}: ${displayTitle} Ch. ${latest.chapter}`);
+
+      // /track Cloudflare fallback (mode=init) ဆိုရင် Telegram ဆီ တန်းအကြောင်းပြန်ပေးမယ်
+      if (RUN_MODE === "init") {
+        const lockNote =
+          skippedLocked > 0 ? `\n🔒 Locked/Coin chapter ${skippedLocked} ခုကို ဖယ်ထားပါတယ်။` : "";
+        await sendMessage(
+          BOT_TOKEN,
+          sub.chat_id,
+          [
+            `✅ ချိတ်ဆက်ပြီးပါပြီ! (ID: ${sub.id})`,
+            `📌 Title: ${displayTitle}`,
+            `📖 Latest Free Chapter: Ch. ${latest.chapter}${lockNote}`,
+            `🔗 ${url}`,
+          ].join("\n")
+        );
+        await sleep(TELEGRAM_PACING_MS);
+      }
+      continue;
+    }
+
+    // 2. Find all new free chapters strictly greater than last_chapter (Mass Release support)
+    const newChapters = chapters.filter((ch) => ch.chapter > sub.last_chapter);
+
+    if (newChapters.length > 0) {
+      const newest = newChapters[newChapters.length - 1];
+      console.log(
+        `  🚀 NEW CHAPTERS for ${displayTitle}: ${sub.last_chapter} -> ${newest.chapter} (${newChapters.length} ch)`
+      );
+
+      const text = formatReminderMessage(displayTitle, newChapters, url);
+      const sent = await sendMessage(BOT_TOKEN, sub.chat_id, text);
+
+      if (sent.ok) {
+        stats.notifiedCount++;
+        await supabase
+          .from("tracked_manhwas")
+          .update({
+            title: displayTitle,
+            last_chapter: newest.chapter,
+            last_checked_at: now,
+          })
+          .eq("id", sub.id);
+      } else {
+        console.error(`  ❌ Telegram send failed for chat ${sub.chat_id}:`, sent.description);
+      }
+
+      await sleep(TELEGRAM_PACING_MS);
+    } else {
+      await supabase
+        .from("tracked_manhwas")
+        .update({
+          ...(sub.title ? {} : { title: displayTitle }),
+          last_checked_at: now,
+        })
+        .eq("id", sub.id);
+    }
+  }
 }
 
 async function main() {
-  const { data: rows, error } = await supabase
-    .from("tracked_manhwas")
-    .select("*")
-    .order("id", { ascending: true });
+  console.log(
+    `Starting check | mode=${RUN_MODE} | chat=${FILTER_CHAT_ID || "ALL"} | target_id=${
+      FILTER_TARGET_ID || "ALL"
+    }`
+  );
 
+  let query = supabase.from("tracked_manhwas").select("*").order("id", { ascending: true });
+  if (FILTER_CHAT_ID) query = query.eq("chat_id", FILTER_CHAT_ID);
+  if (FILTER_TARGET_ID && /^\d+$/.test(FILTER_TARGET_ID)) {
+    query = query.eq("id", Number(FILTER_TARGET_ID));
+  }
+
+  const { data: rows, error } = await query;
   if (error) {
     console.error("Failed to fetch tracked_manhwas:", error);
     process.exit(1);
   }
 
   if (!rows || rows.length === 0) {
-    console.log("No tracked manhwas found.");
+    console.log("No tracked manhwas matched query.");
+    if (RUN_MODE === "manual" && FILTER_CHAT_ID) {
+      await sendMessage(BOT_TOKEN, FILTER_CHAT_ID, "📭 စစ်ဆေးစရာ Manhwa မရှိသေးပါဘူး။");
+    }
     return;
   }
 
-  // URL တူတဲ့ row တွေကို စုပြီး ၁ ခါပဲ scrape လုပ်မယ်
+  // Deduplicate URLs across chats so each unique URL is scraped only once
   const groupedByUrl = new Map();
   for (const row of rows) {
     if (!groupedByUrl.has(row.url)) groupedByUrl.set(row.url, []);
     groupedByUrl.get(row.url).push(row);
   }
 
-  console.log(`Checking ${groupedByUrl.size} unique manhwa URL(s)...`);
+  const uniqueUrls = Array.from(groupedByUrl.keys());
+  console.log(`Checking ${uniqueUrls.length} unique URL(s) (${rows.length} subscription(s))...`);
 
-  for (const [url, subscribers] of groupedByUrl.entries()) {
-    console.log(`\nChecking: ${url}`);
-    try {
-      const { title: scrapedTitle, latest } = await scrapeManhwa(url);
+  const stats = {
+    checkedCount: uniqueUrls.length,
+    notifiedCount: 0,
+    failedUrls: [],
+  };
 
-      if (!latest) {
-        console.warn(`  ⚠️ Could not extract chapter from ${url}`);
-        continue;
+  // Phase 1: Fast parallel direct fetch (concurrency = 5)
+  const flareQueue = [];
+  await runWithConcurrency(uniqueUrls, DIRECT_CONCURRENCY, async (url) => {
+    const direct = await fetchDirect(url, 12000);
+    if (direct.ok) {
+      const parsed = extractChapters(direct.html, url);
+      if (parsed.latest) {
+        console.log(
+          `[Direct OK] ${url} -> Ch. ${parsed.latest.chapter} (skipped locked: ${parsed.skippedLocked})`
+        );
+        await processScrapedResult(url, groupedByUrl.get(url), parsed, stats);
+        return;
       }
-
-      for (const sub of subscribers) {
-        const displayTitle = sub.title || scrapedTitle || url;
-        const now = new Date().toISOString();
-
-        // First-time baseline check (အဟောင်းတွေကို spam မပို့ဘဲ လက်ရှိ chapter ကို မှတ်ထားမယ်)
-        if (sub.last_chapter === null) {
-          await supabase
-            .from("tracked_manhwas")
-            .update({
-              title: displayTitle,
-              last_chapter: latest.chapter,
-              last_checked_at: now,
-            })
-            .eq("id", sub.id);
-          console.log(`  📌 Baseline set for chat ${sub.chat_id}: ${displayTitle} Ch. ${latest.chapter}`);
-          continue;
-        }
-
-        // Chapter အသစ်ထွက်လာရင် Remind ပို့မယ်
-        if (latest.chapter > sub.last_chapter) {
-          console.log(`  🚀 NEW CHAPTER! ${displayTitle}: ${sub.last_chapter} -> ${latest.chapter}`);
-          const sent = await sendTelegramReminder(
-            sub.chat_id,
-            displayTitle,
-            latest.chapter,
-            latest.chapterUrl || url
-          );
-
-          if (sent) {
-            await supabase
-              .from("tracked_manhwas")
-              .update({
-                title: displayTitle,
-                last_chapter: latest.chapter,
-                last_checked_at: now,
-              })
-              .eq("id", sub.id);
-          }
-        } else {
-          await supabase
-            .from("tracked_manhwas")
-            .update({ last_checked_at: now })
-            .eq("id", sub.id);
-        }
-      }
-    } catch (err) {
-      console.error(`  ❌ Error checking ${url}:`, err.message);
+      console.log(`[Direct 200 -> FlareSolverr queue] No free chapters parsed: ${url}`);
+    } else {
+      console.log(`[Direct failed: ${direct.reason} -> FlareSolverr queue] ${url}`);
     }
+    flareQueue.push(url);
+  });
 
-    // Target site တွေ rate-limit မထိအောင် ခဏနားမယ်
-    await sleep(1500);
+  // Phase 2: FlareSolverr with shared browser session for Cloudflare/JS sites
+  if (flareQueue.length > 0) {
+    console.log(`\nProcessing ${flareQueue.length} URL(s) via FlareSolverr...`);
+    const sessionId = await createFlareSession();
+    try {
+      for (const url of flareQueue) {
+        console.log(`\n[FlareSolverr] Checking: ${url}`);
+        try {
+          const html = await fetchViaFlareSolverr(url, sessionId);
+          const parsed = extractChapters(html, url);
+          if (parsed.latest) {
+            console.log(
+              `  [FlareSolverr OK] Ch. ${parsed.latest.chapter} (skipped locked: ${parsed.skippedLocked})`
+            );
+          }
+          await processScrapedResult(url, groupedByUrl.get(url), parsed, stats);
+        } catch (err) {
+          console.error(`  ❌ FlareSolverr error for ${url}:`, err.message);
+          stats.failedUrls.push(url);
+        }
+        await sleep(1000);
+      }
+    } finally {
+      await destroyFlareSession(sessionId);
+    }
   }
 
-  console.log("\nDone checking all manhwas.");
+  // Send feedback for manual /check or failed /track init
+  if (RUN_MODE === "init" && FILTER_CHAT_ID && stats.failedUrls.length > 0) {
+    await sendMessage(
+      BOT_TOKEN,
+      FILTER_CHAT_ID,
+      [
+        "⚠️ FlareSolverr နဲ့ စစ်ပေမယ့် Chapter နံပါတ် ဖတ်မရသေးပါ။",
+        `🔗 ${stats.failedUrls[0]}`,
+        "Site က Cloudflare CAPTCHA အပြင်းစားခံထားတာ သို့မဟုတ် custom HTML structure ဖြစ်နိုင်ပါတယ်။",
+      ].join("\n")
+    );
+  }
+
+  if (RUN_MODE === "manual" && FILTER_CHAT_ID) {
+    if (stats.notifiedCount === 0) {
+      const failNote =
+        stats.failedUrls.length > 0
+          ? `\n⚠️ ဖတ်မရတဲ့ link ${stats.failedUrls.length} ခု ရှိပါတယ်။`
+          : "";
+      await sendMessage(
+        BOT_TOKEN,
+        FILTER_CHAT_ID,
+        `✅ Manhwa ${stats.checkedCount} ခု စစ်ပြီးပါပြီ — Chapter အသစ် မထွက်သေးပါ။${failNote}`
+      );
+    } else {
+      await sendMessage(
+        BOT_TOKEN,
+        FILTER_CHAT_ID,
+        `✅ Manhwa ${stats.checkedCount} ခု စစ်ပြီးပါပြီ — Update အသစ် ${stats.notifiedCount} ခု ပို့ပေးလိုက်ပါပြီ။`
+      );
+    }
+  }
+
+  console.log(
+    `\nFinished | checked=${stats.checkedCount} | notified=${stats.notifiedCount} | failed=${stats.failedUrls.length}`
+  );
 }
 
 main();

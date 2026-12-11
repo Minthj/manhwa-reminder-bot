@@ -2,9 +2,27 @@ name: Check Manhwa Updates
 
 on:
   schedule:
-    # မိနစ် ၃၀ တစ်ခါ run မယ် (Private repo သုံးရင် free minutes ချွေတာဖို့ "0 * * * *" ပြောင်းပါ)
-    - cron: "*/30 * * * *"
-  workflow_dispatch: # GitHub Actions tab ကနေ ကိုယ်တိုင် Run workflow နှိပ်စမ်းလို့ရအောင်
+    # တစ်နေ့ 4 ခါ Auto Run (UTC Time -> Myanmar Time = UTC + 6:30)
+    # 03:00 UTC = 09:30 AM MMT
+    # 08:00 UTC = 02:30 PM MMT
+    # 13:00 UTC = 07:30 PM MMT
+    # 17:00 UTC = 11:30 PM MMT
+    - cron: "0 3,8,13,17 * * *"
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode (cron | manual | init)"
+        required: false
+        default: "manual"
+      chat_id:
+        description: "Optional Telegram chat_id filter"
+        required: false
+        default: ""
+      target_id:
+        description: "Optional tracked_manhwas row ID filter"
+        required: false
+        default: ""
 
 jobs:
   check-updates:
@@ -51,4 +69,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           FLARESOLVERR_URL: http://localhost:8191/v1
+          RUN_MODE: ${{ github.event.inputs.mode || 'cron' }}
+          TARGET_CHAT_ID: ${{ github.event.inputs.chat_id || '' }}
+          TARGET_ID: ${{ github.event.inputs.target_id || '' }}
         run: node scripts/check-updates.js
